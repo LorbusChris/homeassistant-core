@@ -58,8 +58,9 @@ _LEADER_REGISTERING_API = AwesomeVersion("0.6.0")
 _WRITE_WINDOW_S = 2 * API_TIMEOUT + PENDING_DATASET_TIMEOUT
 
 # What IssuedTimestamps holds for one network: the newest stamp issued, until
-# when it propagates, and the migration under way (target, router) if any.
-type _Record = tuple[tuple[int, int], float, tuple[str, str] | None]
+# when it propagates, and the migration under way (target, router) if any;
+# the router only until the migration is recorded.
+type _Record = tuple[tuple[int, int], float, tuple[str, str | None] | None]
 
 
 class IssuedTimestamps:
@@ -78,9 +79,12 @@ class IssuedTimestamps:
     supersedes it, and devices that only ever received the first one switch
     to a different network than the rest.
 
-    It also remembers which network a migration moves to, and through which
-    router, until the migration is recorded: a write the router never answered
-    may have landed, and that router later found on that network settles it.
+    It also remembers which network a migration moves to. While the window is
+    open, a mesh is on its way to that network as it was when sent, so it
+    counts as mid-change too: moved on or re-keyed in the meantime, it would
+    strand what arrives. And through which router, until the migration is
+    recorded: a write the router never answered may have landed, and that
+    router later found on that network settles it.
     """
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -95,7 +99,7 @@ class IssuedTimestamps:
         )
         self._issued: dict[str, tuple[int, int]] = {}
         self._until: dict[str, float] = {}
-        self._migration: dict[str, tuple[str, str]] = {}
+        self._migration: dict[str, tuple[str, str | None]] = {}
 
     async def async_load(self) -> None:
         """Load what was issued before the last restart."""
@@ -104,22 +108,35 @@ class IssuedTimestamps:
                 seconds, ticks = record["timestamp"]
                 self._issued[xpan] = (seconds, ticks)
                 self._until[xpan] = record["until"]
-                if (target := record.get("target")) and (
-                    router := record.get("router")
-                ):
-                    self._migration[xpan] = (target, router)
+                if target := record.get("target"):
+                    self._migration[xpan] = (target, record.get("router"))
 
     def get(self, extended_pan_id: str) -> tuple[int, int]:
         """Return the newest timestamp issued for a network."""
         return self._issued.get(extended_pan_id, (0, 0))
 
-    def seconds_in_flight(self, extended_pan_id: str) -> int:
+    def seconds_propagating(self, extended_pan_id: str) -> int:
         """Return how long the dataset issued for a network keeps propagating.
 
         Zero once its delay has expired, or when nothing was issued.
         """
         remaining = self._until.get(extended_pan_id, 0) - dt_util.utcnow().timestamp()
         return max(0, math.ceil(remaining))
+
+    def seconds_in_flight(self, extended_pan_id: str) -> int:
+        """Return how long a network stays mid-change.
+
+        For as long as a dataset issued for it keeps propagating, or a mesh
+        sent onto it from another network keeps counting down to arrive. A
+        write that moves the network's mesh in the meantime -- a migration, a
+        key rotation, a channel change -- leaves part of it behind.
+        """
+        arriving = (
+            self.seconds_propagating(source)
+            for source, (target, _) in self._migration.items()
+            if target == extended_pan_id
+        )
+        return max(self.seconds_propagating(extended_pan_id), *arriving, 0)
 
     def record(self, extended_pan_id: str) -> _Record | None:
         """Return what is recorded for a network, to hand to async_restore."""
@@ -151,8 +168,13 @@ class IssuedTimestamps:
         )
 
     async def async_confirm(self, extended_pan_id: str) -> None:
-        """Forget the target of a migration now recorded."""
-        if self._migration.pop(extended_pan_id, None) is not None:
+        """Forget the router of a migration now recorded.
+
+        Its target stays: the mesh is still on its way there.
+        """
+        migration = self._migration.get(extended_pan_id)
+        if migration is not None and migration[1] is not None:
+            self._migration[extended_pan_id] = (migration[0], None)
             await self._async_save()
 
     async def async_set(
@@ -275,7 +297,9 @@ class IssuedTimestamps:
                 "until": self._until[xpan],
             }
             if migration := self._migration.get(xpan):
-                record["target"], record["router"] = migration
+                record["target"], router = migration
+                if router is not None:
+                    record["router"] = router
             data[xpan] = record
         await self._store.async_save(data)
 
@@ -496,7 +520,8 @@ class OTBRData:
         The change reaches every router on the mesh, so it is recorded like a
         migration: a migration of the mesh is refused until the delay expires,
         and stamped above the change afterwards. Refused while a migration is
-        propagating, for the same reason. The caller holds the dataset lock.
+        propagating or arriving, for the same reason. The caller holds the
+        dataset lock.
         """
         active = await self.get_active_dataset()
         if active is None or not active.extended_pan_id:

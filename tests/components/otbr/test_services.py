@@ -1239,6 +1239,173 @@ async def test_second_migration_of_a_mesh_waits_for_the_first(
     assert stamps == [1004, 1005]
 
 
+async def test_a_network_still_receiving_a_mesh_cannot_move_on(
+    hass: HomeAssistant,
+    otbr_config_entry_thread: None,
+    otbr_config_entry_multipan: str,
+    aioclient_mock: AiohttpClientMocker,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The network a migration moves onto is left alone until the mesh arrives.
+
+    The mesh was sent that network as it is. Moved on in the meantime through
+    a router already there, even with a shorter delay, the network it reaches
+    has been left by everyone else. The record outlives the recording of the
+    migration and a restart, like the window.
+    """
+    mock_pending_endpoint(aioclient_mock)
+    aioclient_mock.get(
+        "/dev/ttyAMA1/node/dataset/pending", status=HTTPStatus.NO_CONTENT
+    )
+    aioclient_mock.put("/dev/ttyAMA1/node/dataset/pending", status=HTTPStatus.CREATED)
+    thread_entry = next(
+        entry
+        for entry in hass.config_entries.async_loaded_entries("otbr")
+        if entry.entry_id != otbr_config_entry_multipan
+    )
+    third = dict(tlv_parser.parse_tlv(TARGET))
+    third[MeshcopTLVType.EXTPANID] = tlv_parser.MeshcopTLVItem(
+        MeshcopTLVType.EXTPANID, bytes.fromhex("3333333344444444")
+    )
+
+    await call_migrate(
+        hass, dataset=TARGET, delay=600, config_entry=otbr_config_entry_multipan
+    )
+    del hass.data[ISSUED_TIMESTAMPS_KEY]
+
+    with patch.object(
+        thread_entry.runtime_data,
+        "get_active_dataset_tlvs",
+        return_value=bytes.fromhex(TARGET),
+    ):
+        with pytest.raises(HomeAssistantError) as exc_info:
+            await call_migrate(
+                hass,
+                dataset=tlv_parser.encode_tlv(third),
+                delay=300,
+                config_entry=thread_entry.entry_id,
+            )
+        assert exc_info.value.translation_key == "migration_in_flight"
+        assert exc_info.value.translation_placeholders == {"remaining": "600"}
+        assert len(pending_calls(aioclient_mock)) == 1
+
+        freezer.tick(600)
+        response = await call_migrate(
+            hass,
+            dataset=tlv_parser.encode_tlv(third),
+            delay=300,
+            config_entry=thread_entry.entry_id,
+        )
+
+    assert response["status"] == "migrating"
+    assert [str(put[1]) for put in pending_calls(aioclient_mock)] == [
+        f"{BASE_URL}/node/dataset/pending",
+        "/dev/ttyAMA1/node/dataset/pending",
+    ]
+
+
+async def test_a_mesh_is_not_sent_onto_a_network_that_is_moving_on(
+    hass: HomeAssistant,
+    otbr_config_entry_thread: None,
+    otbr_config_entry_multipan: str,
+    aioclient_mock: AiohttpClientMocker,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A network whose own mesh is counting down receives no other mesh.
+
+    Sent there regardless, the mesh would arrive after the others have left,
+    or on the channel they have left.
+    """
+    mock_pending_endpoint(aioclient_mock)
+    aioclient_mock.get(
+        "/dev/ttyAMA1/node/dataset/pending", status=HTTPStatus.NO_CONTENT
+    )
+    aioclient_mock.put("/dev/ttyAMA1/node/dataset/pending", status=HTTPStatus.CREATED)
+    thread_entry = next(
+        entry
+        for entry in hass.config_entries.async_loaded_entries("otbr")
+        if entry.entry_id != otbr_config_entry_multipan
+    )
+    third = dict(tlv_parser.parse_tlv(TARGET))
+    third[MeshcopTLVType.EXTPANID] = tlv_parser.MeshcopTLVItem(
+        MeshcopTLVType.EXTPANID, bytes.fromhex("3333333344444444")
+    )
+
+    with patch.object(
+        thread_entry.runtime_data,
+        "get_active_dataset_tlvs",
+        return_value=bytes.fromhex(TARGET),
+    ):
+        await call_migrate(
+            hass,
+            dataset=tlv_parser.encode_tlv(third),
+            delay=600,
+            config_entry=thread_entry.entry_id,
+        )
+
+        with pytest.raises(HomeAssistantError) as exc_info:
+            await call_migrate(
+                hass, dataset=TARGET, config_entry=otbr_config_entry_multipan
+            )
+        assert exc_info.value.translation_key == "target_in_flight"
+        assert exc_info.value.translation_placeholders == {"remaining": "600"}
+        assert len(pending_calls(aioclient_mock)) == 1
+
+        freezer.tick(600)
+        response = await call_migrate(
+            hass, dataset=TARGET, config_entry=otbr_config_entry_multipan
+        )
+
+    assert response["status"] == "migrating"
+    assert len(pending_calls(aioclient_mock)) == 2
+
+
+async def test_a_second_mesh_may_join_a_network_still_receiving_one(
+    hass: HomeAssistant,
+    otbr_config_entry_thread: None,
+    otbr_config_entry_multipan: str,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Meshes converging on one network do not wait for each other.
+
+    Each arrives on the network it was sent, which is not moving; the second
+    is stamped above the first, which the store knows by then.
+    """
+    mock_pending_endpoint(aioclient_mock)
+    aioclient_mock.get(
+        "/dev/ttyAMA1/node/dataset/pending", status=HTTPStatus.NO_CONTENT
+    )
+    aioclient_mock.put("/dev/ttyAMA1/node/dataset/pending", status=HTTPStatus.CREATED)
+    thread_entry = next(
+        entry
+        for entry in hass.config_entries.async_loaded_entries("otbr")
+        if entry.entry_id != otbr_config_entry_multipan
+    )
+    third = dict(tlv_parser.parse_tlv(TARGET))
+    third[MeshcopTLVType.EXTPANID] = tlv_parser.MeshcopTLVItem(
+        MeshcopTLVType.EXTPANID, bytes.fromhex("3333333344444444")
+    )
+
+    await call_migrate(
+        hass, dataset=TARGET, delay=600, config_entry=otbr_config_entry_multipan
+    )
+    with patch.object(
+        thread_entry.runtime_data,
+        "get_active_dataset_tlvs",
+        return_value=bytes.fromhex(tlv_parser.encode_tlv(third)),
+    ):
+        response = await call_migrate(
+            hass, dataset=TARGET, config_entry=thread_entry.entry_id
+        )
+
+    assert response["status"] == "migrating"
+    stamps = [
+        tlv_parser.parse_tlv(put[2])[MeshcopTLVType.ACTIVETIMESTAMP].seconds
+        for put in pending_calls(aioclient_mock)
+    ]
+    assert stamps == [1004, 1005]
+
+
 async def test_channel_change_waits_for_dataset_lock(
     hass: HomeAssistant,
     otbr_config_entry_multipan: str,

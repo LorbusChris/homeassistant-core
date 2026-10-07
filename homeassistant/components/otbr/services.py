@@ -573,11 +573,15 @@ async def _async_migrate_under_lock(
         )
 
     delay = _effective_delay(active, target, call.data[ATTR_DELAY])
+    target_xpan = str(target[MeshcopTLVType.EXTPANID]).lower()
 
     # A newer stamp is not enough while an earlier dataset issued for
     # this mesh is still propagating: a router that has not learned it
     # yet accepts this one in its place, and devices that only got the
-    # earlier dataset end up on a different network than the rest.
+    # earlier dataset end up on a different network than the rest. Nor
+    # while a mesh sent here from another network is still on its way:
+    # it was sent this network as it is, and would arrive on one that
+    # has moved on or been re-keyed.
     if remaining := issued.seconds_in_flight(source_xpan):
         raise HomeAssistantError(
             translation_domain=DOMAIN,
@@ -585,9 +589,19 @@ async def _async_migrate_under_lock(
             translation_placeholders={"remaining": str(remaining)},
         )
 
+    # The same the other way round: a mesh sent onto a network whose own
+    # mesh is counting down to a dataset arrives on a network that the
+    # others have left, or on their old channel.
+    if remaining := issued.seconds_propagating(target_xpan):
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="target_in_flight",
+            translation_placeholders={"remaining": str(remaining)},
+        )
+
     # Only an identical dataset is a no-op: a dataset that keeps the
     # network but replaces its credentials is how a key is rotated.
-    # Checked after the window above, since this router can still report
+    # Checked after the windows above, since this router can still report
     # an active dataset the mesh is already leaving.
     if _same_network_settings(active, target):
         return {"status": "already_on_network"}, None
@@ -621,7 +635,7 @@ async def _async_migrate_under_lock(
         (seconds, 0),
         delay,
         lambda: data.set_pending_dataset_tlvs(pending_tlvs),
-        migration=(str(target[MeshcopTLVType.EXTPANID]).lower(), entry.entry_id),
+        migration=(target_xpan, entry.entry_id),
     )
 
     # What the network will run after the delay is the re-stamped

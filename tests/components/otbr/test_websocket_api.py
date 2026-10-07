@@ -1031,6 +1031,46 @@ async def test_dataset_write_while_the_mesh_is_migrating(
     set_channel_mock.assert_not_called()
 
 
+@pytest.mark.parametrize("command", ["create_network", "set_network", "set_channel"])
+async def test_dataset_write_while_a_mesh_is_arriving(
+    hass: HomeAssistant,
+    otbr_config_entry_thread: None,
+    websocket_client: MockHAClientWebSocket,
+    command: str,
+) -> None:
+    """A router on a network another mesh is migrating onto is left alone too.
+
+    That mesh was sent the network as it is; written to now, this router
+    would move the network on before it arrives.
+    """
+    issued = await async_get_issued_timestamps(hass)
+    await issued.async_restore(
+        "1111111122222222",
+        ((1, 0), dt_util.utcnow().timestamp() + 300, ("abcd1234abcd1234", None)),
+    )
+    with (
+        patch(
+            "python_otbr_api.OTBR.get_extended_address",
+            return_value=TEST_BORDER_AGENT_EXTENDED_ADDRESS,
+        ),
+        patch(
+            "python_otbr_api.OTBR.get_active_dataset",
+            return_value=python_otbr_api.ActiveDataSet(
+                channel=15, extended_pan_id="ABCD1234ABCD1234"
+            ),
+        ),
+        patch("python_otbr_api.OTBR.set_enabled") as set_enabled_mock,
+        patch("python_otbr_api.OTBR.set_channel") as set_channel_mock,
+    ):
+        msg = await _dataset_write(hass, websocket_client, command)
+
+    assert not msg["success"]
+    assert msg["error"]["code"] == "migration_in_flight"
+    assert msg["error"]["translation_placeholders"] == {"remaining": "300"}
+    set_enabled_mock.assert_not_called()
+    set_channel_mock.assert_not_called()
+
+
 async def test_a_channel_change_records_its_propagation_window(
     hass: HomeAssistant,
     otbr_config_entry_thread: None,

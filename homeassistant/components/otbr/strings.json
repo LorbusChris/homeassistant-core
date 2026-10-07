@@ -31,7 +31,7 @@
       "message": "The dataset must be Thread operational dataset TLVs in hex."
     },
     "migration_in_flight": {
-      "message": "This network is already migrating: a migration started from Home Assistant still has {remaining} seconds of its delay left. Wait for it to complete, then try again."
+      "message": "This network is still migrating: a migration started from Home Assistant onto or off it has {remaining} seconds of its delay left. Wait for it to complete, then try again."
     },
     "no_active_network": {
       "message": "The border router has no active network to migrate; join it to a network first."
@@ -59,6 +59,9 @@
     },
     "router_dataset_invalid": {
       "message": "The border router returned a dataset that could not be parsed or has no extended PAN ID."
+    },
+    "target_in_flight": {
+      "message": "The target network is itself migrating: a migration started from Home Assistant off it has {remaining} seconds of its delay left. Wait for it to complete, then try again."
     },
     "timestamp_exhausted": {
       "message": "The network's dataset timestamp cannot be increased any further."

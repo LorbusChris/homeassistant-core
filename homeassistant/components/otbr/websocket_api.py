@@ -167,7 +167,8 @@ async def _async_refused_while_migrating(
     once the delay expires, undoing the replacement; handed another pending
     dataset, it supersedes the change for the whole mesh. The migrate action
     refuses in this state, and the window it persists also covers a router
-    on the mesh that has not learned the pending dataset yet.
+    on the mesh that has not learned the pending dataset yet, and a network
+    that another mesh is still migrating onto.
 
     Sends the refusal, or the failure of asking, and returns whether it did.
     """

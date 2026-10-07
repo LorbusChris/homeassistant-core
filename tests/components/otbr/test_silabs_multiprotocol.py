@@ -150,6 +150,32 @@ async def test_async_change_channel_refuses_while_the_mesh_is_migrating(
     mock_set_channel.assert_not_awaited()
 
 
+async def test_async_change_channel_refuses_while_a_mesh_is_arriving(
+    hass: HomeAssistant, otbr_config_entry_multipan
+) -> None:
+    """A channel change waits for a mesh migrating onto this network.
+
+    That mesh was sent the network on its current channel. The migration's
+    record keeps its target for as long as its window is open, which is what
+    says the network is still receiving.
+    """
+    issued = await async_get_issued_timestamps(hass)
+    await issued.async_restore(
+        "1111111122222222",
+        ((1004, 0), dt_util.utcnow().timestamp() + 300, ("f642646da209b1c0", None)),
+    )
+
+    with (
+        patch("python_otbr_api.OTBR.set_channel") as mock_set_channel,
+        pytest.raises(HomeAssistantError) as exc_info,
+    ):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    assert exc_info.value.translation_key == "migration_in_flight"
+    assert exc_info.value.translation_placeholders == {"remaining": "300"}
+    mock_set_channel.assert_not_awaited()
+
+
 async def test_async_change_channel_no_pending(
     hass: HomeAssistant, otbr_config_entry_multipan
 ) -> None:
