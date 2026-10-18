@@ -12,8 +12,11 @@ from .dataset_store import (
     active_timestamp,
     async_add_dataset,
     async_get_dataset,
+    async_get_dataset_source,
     async_get_preferred_dataset,
     async_get_store,
+    async_update_dataset,
+    dataset_extended_pan_id,
     datasets_equivalent,
 )
 from .pending_dataset import (
@@ -38,12 +41,15 @@ __all__ = [
     "async_add_dataset",
     "async_get_dataset",
     "async_get_dataset_lock",
+    "async_get_dataset_source",
     "async_get_preferred_dataset",
     "async_get_propagation_windows",
     "async_get_store",
     "async_get_unconfirmed_changes",
     "async_read_back_later",
     "async_run_dataset_change",
+    "async_update_dataset",
+    "dataset_extended_pan_id",
     "datasets_equivalent",
 ]
 
