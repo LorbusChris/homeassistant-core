@@ -327,11 +327,15 @@ class OTBRData:
             )
         extended_pan_id = str(xpan).lower()
         windows = await async_get_propagation_windows(hass)
-        if remaining := windows.seconds_left(extended_pan_id):
+        if remaining := windows.pending_seconds_left(extended_pan_id):
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="dataset_propagating",
                 translation_placeholders={"remaining": str(remaining)},
+            )
+        if windows.seconds_left(extended_pan_id):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="network_devices_moving"
             )
         await async_check_no_pending_dataset(
             hass, extended_pan_id, checked=(DOMAIN, self.entry_id)
@@ -364,10 +368,10 @@ class OTBRData:
             )
         except HomeAssistantError:
             # A window kept is a write that may land yet.
-            if remaining := windows.seconds_left(extended_pan_id):
+            if remaining := windows.pending_seconds_left(extended_pan_id):
                 self.async_read_back_later(hass, remaining)
             raise
-        self.async_read_back_later(hass, windows.seconds_left(extended_pan_id))
+        self.async_read_back_later(hass, windows.pending_seconds_left(extended_pan_id))
 
     @callback
     def async_read_back_later(self, hass: HomeAssistant, delay: float) -> None:
