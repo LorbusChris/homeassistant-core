@@ -6,8 +6,10 @@ router, or another integration's, must wait until it has.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from contextlib import asynccontextmanager
 import math
+from uuid import uuid4
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -55,7 +57,25 @@ class PropagationWindows:
             self._until = data
 
     def seconds_left(self, extended_pan_id: str) -> int:
-        """Return the seconds a network's window has left, zero when none is open."""
+        """Return the seconds a network's window has left, zero when none is open.
+
+        Devices being moved onto the network hold it open too.
+        """
+        key = extended_pan_id.lower()
+        held = f"{_HELD}{key}:"
+        return _seconds_left(
+            max(
+                (
+                    until
+                    for name, until in self._until.items()
+                    if name == key or name.startswith(held)
+                ),
+                default=0,
+            )
+        )
+
+    def pending_seconds_left(self, extended_pan_id: str) -> int:
+        """Return the seconds a pending dataset written to a network propagates."""
         return _seconds_left(self._until.get(extended_pan_id.lower(), 0))
 
     async def async_write(
@@ -74,32 +94,64 @@ class PropagationWindows:
         window from then on when in_flight says it may still propagate, and
         hands it back otherwise.
         """
-        keys = {extended_pan_id.lower() for extended_pan_id in extended_pan_ids}
+        keys = _keys(extended_pan_ids)
         previous = {key: self._until.get(key) for key in keys}
 
-        async def set_until(until: dict[str, float | None]) -> None:
-            for key, value in until.items():
-                if value is None:
-                    self._until.pop(key, None)
-                else:
-                    self._until[key] = value
-            await self._store.async_save(self._until)
-
-        def from_now(seconds: float) -> dict[str, float | None]:
-            return dict.fromkeys(keys, dt_util.utcnow().timestamp() + seconds)
-
-        await set_until(from_now(delay + write_timeout))
+        await self._async_set(_from_now(keys, delay + write_timeout))
         try:
             await write()
         except HomeAssistantError as err:
             if await in_flight(err):
                 # Measured from the latest moment the write can have landed.
-                await set_until(from_now(delay))
+                await self._async_set(_from_now(keys, delay))
             else:
-                await set_until(previous)
+                await self._async_set(previous)
             raise
         # Counted from the router's answer, not from the request.
-        await set_until(from_now(delay))
+        await self._async_set(_from_now(keys, delay))
+
+    @asynccontextmanager
+    async def async_hold(
+        self, extended_pan_ids: Collection[str], seconds: float
+    ) -> AsyncIterator[Callable[[float], Awaitable[None]]]:
+        """Keep the networks' windows open while devices are moved onto them.
+
+        Opened for seconds, the longest the move can take, so that a restart
+        meanwhile keeps it; the function handed out opens it anew from now.
+        Each move holds the networks on its own, so moves run side by side;
+        handed back when the move ends.
+        """
+        hold = uuid4().hex
+        keys = {f"{_HELD}{key}:{hold}" for key in _keys(extended_pan_ids)}
+
+        async def extend(seconds: float) -> None:
+            await self._async_set(_from_now(keys, seconds))
+
+        await extend(seconds)
+        try:
+            yield extend
+        finally:
+            await self._async_set(dict.fromkeys(keys))
+
+    async def _async_set(self, until: dict[str, float | None]) -> None:
+        for key, value in until.items():
+            if value is None:
+                self._until.pop(key, None)
+            else:
+                self._until[key] = value
+        await self._store.async_save(self._until)
+
+
+# Prefixes the records of devices being moved onto a network.
+_HELD = "held:"
+
+
+def _keys(extended_pan_ids: Collection[str]) -> set[str]:
+    return {extended_pan_id.lower() for extended_pan_id in extended_pan_ids}
+
+
+def _from_now(keys: set[str], seconds: float) -> dict[str, float | None]:
+    return dict.fromkeys(keys, dt_util.utcnow().timestamp() + seconds)
 
 
 @singleton(PROPAGATION_WINDOWS_KEY, async_=True)

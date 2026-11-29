@@ -15,7 +15,14 @@ from pytest_homeassistant.common import MockUser, async_fire_time_changed
 from python_otbr_api import tlv_parser
 
 from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN, SERVICE_PRESS
-from homeassistant.components.thread import async_add_dataset, dataset_store
+from homeassistant.components.thread import (
+    BorderRouterManager,
+    ManagedBorderRouter,
+    async_add_dataset,
+    async_get_propagation_windows,
+    async_register_border_router_manager,
+    dataset_store,
+)
 from homeassistant.const import ATTR_ENTITY_ID, STATE_OFF, STATE_ON
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import (
@@ -54,6 +61,37 @@ def _router_answers(matter_client: MagicMock, **values: Any) -> None:
         return {path: values.get(kind) for kind, path in paths.items()}
 
     matter_client.read_attribute.side_effect = read
+
+
+def _router_runs(matter_client: MagicMock, dataset: str = DATASET_1) -> None:
+    """Have the router answer a read of its active dataset with this one."""
+    management = clusters.ThreadBorderRouterManagement.Commands
+
+    async def command(command: Any, **kwargs: Any) -> Any:
+        if isinstance(command, management.GetActiveDatasetRequest):
+            return {"dataset": b64encode(bytes.fromhex(dataset)).decode()}
+        return None
+
+    matter_client.send_device_command.side_effect = command
+
+
+def _with_timestamp(dataset: str, seconds: int) -> str:
+    tlvs = tlv_parser.parse_tlv(dataset)
+    tag = tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP
+    tlvs[tag] = tlv_parser.Timestamp.from_values(tag, seconds)
+    return tlv_parser.encode_tlv(tlvs)
+
+
+def _pending_writes(matter_client: MagicMock) -> list[Any]:
+    """Return the pending datasets written to the router."""
+    return [
+        command
+        for command in _commands(matter_client)
+        if isinstance(
+            command,
+            clusters.ThreadBorderRouterManagement.Commands.SetPendingDatasetRequest,
+        )
+    ]
 
 
 def _device_id(hass: HomeAssistant) -> str:
@@ -113,16 +151,12 @@ async def test_provisioned_router_gets_pending_dataset(
     await setup_integration_with_node_fixture(
         hass, "thread_border_router", matter_client
     )
+    _router_runs(matter_client)
 
     await _push(hass)
 
-    commands = _commands(matter_client)
-    assert len(commands) == 1
-    assert isinstance(
-        commands[0],
-        clusters.ThreadBorderRouterManagement.Commands.SetPendingDatasetRequest,
-    )
-    pending = tlv_parser.parse_tlv(commands[0].pendingDataset.hex())
+    (write,) = _pending_writes(matter_client)
+    pending = tlv_parser.parse_tlv(write.pendingDataset.hex())
     active = tlv_parser.parse_tlv(DATASET_1)
     # The network is the dataset's, with what a pending dataset needs added.
     for tag in (
@@ -140,7 +174,8 @@ async def test_provisioned_router_gets_pending_dataset(
     ):
         timestamp = pending[tag]
         assert isinstance(timestamp, tlv_parser.Timestamp)
-        assert timestamp.seconds == 1
+        # One above the dataset's own, which is newer than the router's.
+        assert timestamp.seconds == 2
 
 
 @pytest.mark.usefixtures("preferred_network")
@@ -176,10 +211,13 @@ async def test_the_preferred_network_is_pushed_by_default(
     await setup_integration_with_node_fixture(
         hass, "thread_border_router", matter_client
     )
+    _router_runs(matter_client)
 
     await _push(hass)
 
-    pending = tlv_parser.parse_tlv(_commands(matter_client)[0].pendingDataset.hex())
+    pending = tlv_parser.parse_tlv(
+        _pending_writes(matter_client)[0].pendingDataset.hex()
+    )
     extpanid = tlv_parser.MeshcopTLVType.EXTPANID
     assert pending[extpanid] == tlv_parser.parse_tlv(DATASET_1)[extpanid]
 
@@ -226,10 +264,13 @@ async def test_the_pending_dataset_is_newer_than_the_routers(
     )
     # The router has moved on since it last reported.
     _router_answers(matter_client, active=41 << 16)
+    _router_runs(matter_client, _with_timestamp(DATASET_1, 41))
 
     await _push(hass)
 
-    pending = tlv_parser.parse_tlv(_commands(matter_client)[0].pendingDataset.hex())
+    pending = tlv_parser.parse_tlv(
+        _pending_writes(matter_client)[0].pendingDataset.hex()
+    )
     for tag in (
         tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP,
         tlv_parser.MeshcopTLVType.PENDINGTIMESTAMP,
@@ -239,10 +280,10 @@ async def test_the_pending_dataset_is_newer_than_the_routers(
         assert timestamp.seconds == 42
 
 
-async def test_a_newer_dataset_keeps_its_own_timestamp(
+async def test_a_newer_dataset_steps_from_its_own_timestamp(
     hass: HomeAssistant, matter_client: MagicMock
 ) -> None:
-    """A dataset already newer than the router's keeps its timestamp, ticks and all."""
+    """A dataset newer than the router's is stamped one second up, keeping its ticks."""
     tlvs = tlv_parser.parse_tlv(DATASET_2)
     tag = tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP
     tlvs[tag] = tlv_parser.Timestamp.from_values(tag, seconds=10, ticks=7)
@@ -252,17 +293,20 @@ async def test_a_newer_dataset_keeps_its_own_timestamp(
     await setup_integration_with_node_fixture(
         hass, "thread_border_router", matter_client
     )
+    _router_runs(matter_client)
 
     await _push(hass, dataset_id=dataset_id)
 
-    pending = tlv_parser.parse_tlv(_commands(matter_client)[0].pendingDataset.hex())
+    pending = tlv_parser.parse_tlv(
+        _pending_writes(matter_client)[0].pendingDataset.hex()
+    )
     for tag in (
         tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP,
         tlv_parser.MeshcopTLVType.PENDINGTIMESTAMP,
     ):
         timestamp = pending[tag]
         assert isinstance(timestamp, tlv_parser.Timestamp)
-        assert (timestamp.seconds, timestamp.ticks) == (10, 7)
+        assert (timestamp.seconds, timestamp.ticks) == (11, 7)
 
 
 @pytest.mark.usefixtures("preferred_network")
@@ -1053,3 +1097,125 @@ async def test_migration_pending_sensor(
         value=NullValue,
     )
     assert hass.states.get(entity_id).state == STATE_OFF
+
+
+async def _open_window(hass: HomeAssistant, extended_pan_id: str) -> None:
+    """Have a pending dataset of the network propagate."""
+
+    async def write() -> None:
+        return None
+
+    async def in_flight(err: HomeAssistantError) -> bool:
+        return True
+
+    windows = await async_get_propagation_windows(hass)
+    await windows.async_write(
+        (extended_pan_id,), 300, write, write_timeout=60, in_flight=in_flight
+    )
+
+
+class _SharedRadio(BorderRouterManager):
+    """A radio on every network that keeps channel 25."""
+
+    integration = "shared"
+    write_timeout = 1
+
+    async def async_get_routers(self) -> list[ManagedBorderRouter]:
+        return []
+
+    async def async_get_active_dataset(
+        self, router: ManagedBorderRouter
+    ) -> bytes | None:
+        raise NotImplementedError
+
+    async def async_has_pending_dataset(self, router: ManagedBorderRouter) -> bool:
+        raise NotImplementedError
+
+    async def async_set_pending_dataset(
+        self, router: ManagedBorderRouter, dataset: bytes
+    ) -> None:
+        raise NotImplementedError
+
+    async def async_write_in_flight(
+        self, router: ManagedBorderRouter, err: HomeAssistantError
+    ) -> bool:
+        raise NotImplementedError
+
+    async def async_get_pinned_channels(
+        self, extended_pan_id: str, channel: int
+    ) -> set[int]:
+        return set() if channel == 25 else {25}
+
+
+async def test_an_incomplete_dataset_is_not_pushed(
+    hass: HomeAssistant, matter_client: MagicMock
+) -> None:
+    """A stored dataset that does not name the whole network is not pushed."""
+    tlvs = tlv_parser.parse_tlv(DATASET_2)
+    del tlvs[tlv_parser.MeshcopTLVType.PSKC]
+    await async_add_dataset(hass, "test", tlv_parser.encode_tlv(tlvs))
+    store = await dataset_store.async_get_store(hass)
+    dataset_id = next(iter(store.datasets))
+    await setup_integration_with_node_fixture(
+        hass, "thread_border_router", matter_client
+    )
+    _router_runs(matter_client)
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _push(hass, dataset_id=dataset_id)
+
+    assert exc_info.value.translation_key == "dataset_incomplete"
+    assert _pending_writes(matter_client) == []
+
+
+@pytest.mark.usefixtures("preferred_network")
+async def test_a_push_keeps_a_shared_radio_on_its_channel(
+    hass: HomeAssistant, matter_client: MagicMock
+) -> None:
+    """A radio of the network that must keep its channel refuses the push."""
+    await setup_integration_with_node_fixture(
+        hass, "thread_border_router", matter_client
+    )
+    _router_runs(matter_client)
+    async_register_border_router_manager(hass, _SharedRadio())
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _push(hass)
+
+    assert exc_info.value.translation_key == "channel_conflict"
+    assert _pending_writes(matter_client) == []
+
+
+@pytest.mark.usefixtures("preferred_network")
+async def test_no_push_while_a_change_spreads(
+    hass: HomeAssistant, matter_client: MagicMock
+) -> None:
+    """A network a pending dataset still spreads over is not pushed to."""
+    await setup_integration_with_node_fixture(
+        hass, "thread_border_router", matter_client
+    )
+    _router_runs(matter_client)
+    await _open_window(hass, NETWORK_1["extended_pan_id"])
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _push(hass)
+
+    assert exc_info.value.translation_key == "dataset_propagating"
+    assert _pending_writes(matter_client) == []
+
+
+@pytest.mark.usefixtures("preferred_network")
+async def test_no_adoption_while_the_network_changes(
+    hass: HomeAssistant, matter_client: MagicMock
+) -> None:
+    """A router is not adopted into a network a pending dataset spreads over."""
+    await setup_integration_with_node_fixture(
+        hass, "thread_border_router", matter_client, override_attributes=UNPROVISIONED
+    )
+    await _open_window(hass, NETWORK_1["extended_pan_id"])
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _push(hass)
+
+    assert exc_info.value.translation_key == "thread_network_change_pending"
+    assert _commands(matter_client) == []

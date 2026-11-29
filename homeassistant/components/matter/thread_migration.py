@@ -11,6 +11,7 @@ from base64 import b64decode
 from collections.abc import AsyncIterator, Awaitable, Callable
 import contextlib
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from chip.clusters import Objects as clusters
@@ -19,6 +20,10 @@ from matter_server.common.errors import MatterError
 from matter_server.common.helpers.util import create_attribute_path
 from python_otbr_api import tlv_parser
 
+from homeassistant.components.thread import (
+    async_get_dataset_lock,
+    async_get_propagation_windows,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
@@ -227,20 +232,49 @@ async def _async_read_networks(
     return values.get(_EXTENDED_PAN_ID_PATH), values.get(_NETWORKS_PATH)
 
 
-def _check_no_network_change(hass: HomeAssistant) -> None:
-    """Refuse a move while a pending dataset may still move a network."""
-    if network_change_pending(hass):
-        raise HomeAssistantError(
-            translation_domain=DOMAIN, translation_key="thread_network_change_pending"
-        )
+@asynccontextmanager
+async def _async_hold_network(
+    hass: HomeAssistant, dataset: bytes
+) -> AsyncIterator[Callable[[float], Awaitable[None]]]:
+    """Keep other changes off the network devices are moved onto.
+
+    Refused while a pending dataset may still move the network. Its window
+    is held open, on disk too, so no border router writes one meanwhile,
+    nor after a restart until the devices' fail-safes have run out.
+    """
+    windows = await async_get_propagation_windows(hass)
+    extended_pan_id = network_id_from_dataset(dataset).hex()
+
+    def check() -> None:
+        if network_change_pending(hass) or windows.pending_seconds_left(
+            extended_pan_id
+        ):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="thread_network_change_pending",
+            )
+
+    # A write in flight opened its window already: refused without waiting
+    # for the lock it holds.
+    check()
+    async with contextlib.AsyncExitStack() as stack:
+        async with async_get_dataset_lock(hass):
+            check()
+            extend = await stack.enter_async_context(
+                windows.async_hold((extended_pan_id,), FAIL_SAFE_EXPIRY)
+            )
+        yield extend
 
 
 @asynccontextmanager
-async def async_fleet_migration(hass: HomeAssistant) -> AsyncIterator[None]:
+async def async_fleet_migration(
+    hass: HomeAssistant, dataset: bytes
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
     """Run one fleet migration at a time, with no single move alongside.
 
     A second run, or a single move, could take a router ahead of the end
-    devices the first run has not moved yet.
+    devices the first run has not moved yet. The function handed out keeps
+    the target network held for the next device.
     """
     if hass.data.get(FLEET_MIGRATION):
         raise HomeAssistantError(
@@ -250,12 +284,12 @@ async def async_fleet_migration(hass: HomeAssistant) -> AsyncIterator[None]:
         raise HomeAssistantError(
             translation_domain=DOMAIN, translation_key="node_reconfiguring"
         )
-    _check_no_network_change(hass)
-    hass.data[FLEET_MIGRATION] = True
-    try:
-        yield
-    finally:
-        hass.data.pop(FLEET_MIGRATION, None)
+    async with _async_hold_network(hass, dataset) as extend:
+        hass.data[FLEET_MIGRATION] = True
+        try:
+            yield partial(extend, FAIL_SAFE_EXPIRY)
+        finally:
+            hass.data.pop(FLEET_MIGRATION, None)
 
 
 async def async_migrate_device(
@@ -272,12 +306,17 @@ async def async_migrate_device(
     told to connect returns to its previous network when the fail-safe
     expires; it stays held until then.
     """
-    if not in_fleet and hass.data.get(FLEET_MIGRATION):
+    if in_fleet:
+        async with async_reconfiguring(hass, endpoint.node.node_id) as keep_until:
+            return await _async_migrate(matter_client, endpoint, dataset, keep_until)
+    if hass.data.get(FLEET_MIGRATION):
         raise HomeAssistantError(
             translation_domain=DOMAIN, translation_key="thread_migration_running"
         )
-    _check_no_network_change(hass)
-    async with async_reconfiguring(hass, endpoint.node.node_id) as keep_until:
+    async with (
+        _async_hold_network(hass, dataset),
+        async_reconfiguring(hass, endpoint.node.node_id) as keep_until,
+    ):
         return await _async_migrate(matter_client, endpoint, dataset, keep_until)
 
 

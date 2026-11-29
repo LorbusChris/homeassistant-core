@@ -104,3 +104,28 @@ async def test_failed_write_restores_each_window(
 async def test_dataset_lock_is_shared(hass: HomeAssistant) -> None:
     """Every caller gets the same lock."""
     assert async_get_dataset_lock(hass) is async_get_dataset_lock(hass)
+
+
+async def test_holds_are_kept_apart(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """A hold keeps writes off a network; each hold ends on its own."""
+    windows = await async_get_propagation_windows(hass)
+
+    async with windows.async_hold((XPAN_A.upper(),), 900) as extend:
+        assert windows.seconds_left(XPAN_A) == 900
+        # It is no pending dataset of the network.
+        assert windows.pending_seconds_left(XPAN_A) == 0
+        async with windows.async_hold((XPAN_A,), 100):
+            assert windows.seconds_left(XPAN_A) == 900
+        assert windows.seconds_left(XPAN_A) == 900
+
+        freezer.tick(800)
+        assert windows.seconds_left(XPAN_A) == 100
+        await extend(900)
+        assert windows.seconds_left(XPAN_A) == 900
+        # Kept on disk for a restart meanwhile.
+        assert len(hass_storage[PROPAGATION_WINDOWS_STORAGE_KEY]["data"]) == 1
+
+    assert windows.seconds_left(XPAN_A) == 0
+    assert hass_storage[PROPAGATION_WINDOWS_STORAGE_KEY]["data"] == {}

@@ -16,6 +16,12 @@ from matter_server.common.models import MatterNodeData
 import pytest
 from pytest_homeassistant.common import MockUser, async_fire_time_changed
 
+from homeassistant.components.matter.thread_migration import (
+    FAIL_SAFE_EXPIRY,
+    async_fleet_migration,
+    network_id_from_dataset,
+)
+from homeassistant.components.thread import async_get_propagation_windows
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import (
     HomeAssistantError,
@@ -78,6 +84,12 @@ class Devices:
 
     async def respond(self, command: Any, node_id: int, **kwargs: Any) -> Any:
         """Answer a command."""
+        if isinstance(
+            command,
+            clusters.ThreadBorderRouterManagement.Commands.GetActiveDatasetRequest,
+        ):
+            # The border router runs the preferred network.
+            return {"dataset": b64encode(bytes.fromhex(DATASET_1)).decode()}
         if isinstance(command, Commands.ConnectNetwork):
             self.networks[node_id] = command.networkID
         if isinstance(
@@ -1241,7 +1253,7 @@ async def test_no_network_change_while_a_device_is_moved(
             blocking=True,
         )
 
-    assert exc_info.value.translation_key == "thread_network_busy"
+    assert exc_info.value.translation_key == "network_devices_moving"
     release.set()
     assert await move == {"result": "migrated"}
 
@@ -1349,7 +1361,7 @@ async def test_no_second_network_change_while_one_is_pending(
 
     with pytest.raises(HomeAssistantError) as exc_info:
         await push()
-    assert exc_info.value.translation_key == "thread_network_change_pending"
+    assert exc_info.value.translation_key == "dataset_propagating"
 
 
 async def test_the_network_change_runs_from_when_the_write_is_done(
@@ -1534,3 +1546,77 @@ async def test_an_unanswered_completion_is_reported_unconfirmed(
 
     assert exc_info.value.translation_key == "thread_migration_unconfirmed"
     assert not _disarmed(matter_client)
+
+
+@pytest.mark.usefixtures("devices")
+async def test_no_move_onto_a_network_a_change_spreads_over(
+    hass: HomeAssistant, matter_client: MagicMock
+) -> None:
+    """A pending dataset of the target network, written anywhere, keeps moves off."""
+    await _setup_integration_with_nodes(
+        hass,
+        matter_client,
+        [create_node_from_fixture("eve_contact_sensor", override_serial=True)],
+    )
+
+    async def write() -> None:
+        return None
+
+    async def in_flight(err: HomeAssistantError) -> bool:
+        return True
+
+    windows = await async_get_propagation_windows(hass)
+    await windows.async_write(
+        (network_id_from_dataset(bytes.fromhex(DATASET_1)).hex(),),
+        300,
+        write,
+        write_timeout=60,
+        in_flight=in_flight,
+    )
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _migrate(hass)
+    assert exc_info.value.translation_key == "thread_network_change_pending"
+
+
+async def test_a_move_holds_its_network(
+    hass: HomeAssistant, matter_client: MagicMock, devices: Devices
+) -> None:
+    """While a device is moved, its target network is held, and released after."""
+    await _setup_integration_with_nodes(
+        hass,
+        matter_client,
+        [create_node_from_fixture("eve_contact_sensor", override_serial=True)],
+    )
+    target = network_id_from_dataset(bytes.fromhex(DATASET_1)).hex()
+    windows = await async_get_propagation_windows(hass)
+    held: list[int] = []
+
+    async def watch(command: Any, **kwargs: Any) -> Any:
+        held.append(windows.seconds_left(target))
+        return await devices.respond(command=command, **kwargs)
+
+    matter_client.send_device_command.side_effect = watch
+
+    assert await _migrate(hass) == {"result": "migrated"}
+
+    assert held
+    assert all(left > 0 for left in held)
+    assert windows.seconds_left(target) == 0
+
+
+async def test_a_fleet_run_keeps_its_network_held(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A fleet run holds its network anew for each device."""
+    dataset = bytes.fromhex(DATASET_1)
+    target = network_id_from_dataset(dataset).hex()
+    windows = await async_get_propagation_windows(hass)
+
+    async with async_fleet_migration(hass, dataset) as keep_holding:
+        assert windows.seconds_left(target) == FAIL_SAFE_EXPIRY
+        freezer.tick(FAIL_SAFE_EXPIRY - 10)
+        await keep_holding()
+        assert windows.seconds_left(target) == FAIL_SAFE_EXPIRY
+
+    assert windows.seconds_left(target) == 0

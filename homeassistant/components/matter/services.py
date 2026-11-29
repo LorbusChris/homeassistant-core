@@ -166,11 +166,17 @@ async def _async_push_thread_dataset(call: ServiceCall) -> None:
     """Hand a dataset, by default the preferred network, to a border router."""
     matter = _get_matter(call)
     endpoint = _resolve_border_router(call, matter)
-    dataset = await _dataset_from_call(call)
+    # Refuses an unknown dataset before the router is asked anything.
+    await _dataset_from_call(call)
     await async_run_on_entry(
         call.hass,
         matter.config_entry,
-        async_push_dataset(call.hass, matter.matter_client, endpoint, dataset),
+        async_push_dataset(
+            call.hass,
+            matter.matter_client,
+            endpoint,
+            call.data.get(MatterServiceArgument.DATASET_ID),
+        ),
         f"matter_push_thread_dataset_{endpoint.node.node_id}",
     )
 
@@ -318,7 +324,7 @@ async def _async_migrate_fleet(
 
     queue.sort(key=lambda item: item[:2])
     failed_order: int | None = None
-    async with async_fleet_migration(hass):
+    async with async_fleet_migration(hass, dataset) as keep_holding:
         for index, (order, node_id, endpoint) in enumerate(queue, start=1):
             entry: dict[str, JsonValueType] = {
                 "name": endpoint.node.name,
@@ -335,6 +341,7 @@ async def _async_migrate_fleet(
                 index,
                 len(queue),
             )
+            await keep_holding()
             try:
                 result = await async_migrate_device(
                     hass, matter.matter_client, endpoint, dataset, in_fleet=True

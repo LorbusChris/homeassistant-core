@@ -236,13 +236,19 @@ async def _async_catch_up(
 
 
 async def _async_pick_router(
-    hass: HomeAssistant, extended_pan_id: str
+    hass: HomeAssistant,
+    extended_pan_id: str,
+    router_id: tuple[str, Hashable] | None = None,
 ) -> tuple[BorderRouterManager, ManagedBorderRouter]:
-    """Return a router on the network, its preferred border agent if managed."""
+    """Return a router on the network, its preferred border agent if managed.
+
+    router_id, the integration and key of a router, picks that one.
+    """
     candidates = [
         (manager, router)
         for manager, router in await _async_routers(hass)
         if router.extended_pan_id == extended_pan_id
+        and (router_id is None or (router.integration, router.key) == router_id)
     ]
     if not candidates:
         raise HomeAssistantError(
@@ -268,24 +274,33 @@ async def _async_pick_router(
 def _check_not_propagating(
     windows: PropagationWindows, extended_pan_ids: Collection[str]
 ) -> None:
-    """Refuse while a pending dataset of one of the networks propagates."""
+    """Refuse while a pending dataset of one of the networks propagates.
+
+    Or while devices are being moved onto one of them.
+    """
     for extended_pan_id in extended_pan_ids:
-        if remaining := windows.seconds_left(extended_pan_id):
+        if remaining := windows.pending_seconds_left(extended_pan_id):
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="dataset_propagating",
                 translation_placeholders={"remaining": str(remaining)},
             )
+        if windows.seconds_left(extended_pan_id):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="network_devices_moving"
+            )
 
 
 async def _async_router_on(
-    hass: HomeAssistant, extended_pan_id: str
+    hass: HomeAssistant,
+    extended_pan_id: str,
+    router_id: tuple[str, Hashable] | None = None,
 ) -> tuple[BorderRouterManager, ManagedBorderRouter, Dataset]:
     """Return a router to change the network through, and its active dataset.
 
     Refused when the router has left the network or holds a pending dataset.
     """
-    manager, router = await _async_pick_router(hass, extended_pan_id)
+    manager, router = await _async_pick_router(hass, extended_pan_id, router_id)
     active_tlvs = await manager.async_get_active_dataset(router)
     try:
         active = (
@@ -447,18 +462,43 @@ async def async_merge_network(hass: HomeAssistant, extended_pan_id: str) -> int:
     The preferred dataset is stamped above both networks and everything the
     store knows of them, stored once the router took it, and stays preferred.
     """
-    extended_pan_id = extended_pan_id.lower()
+    return await _async_move(hass, extended_pan_id.lower(), None, None)
+
+
+async def async_move_network(
+    hass: HomeAssistant,
+    extended_pan_id: str,
+    dataset_id: str,
+    router_id: tuple[str, Hashable],
+) -> int:
+    """Move a network onto a stored dataset through one of its routers.
+
+    router_id is the router's integration and key. Refused like a merge; the
+    dataset may be one of the network itself, to give it other settings.
+    Return the seconds until the network switches.
+    """
+    return await _async_move(hass, extended_pan_id.lower(), dataset_id, router_id)
+
+
+async def _async_move(
+    hass: HomeAssistant,
+    extended_pan_id: str,
+    dataset_id: str | None,
+    router_id: tuple[str, Hashable] | None,
+) -> int:
+    """Move a network onto a stored dataset, by default the preferred one."""
+    preferred = dataset_id is None
     store = await async_get_store(hass)
     async with async_get_dataset_lock(hass):
-        if (target_id := store.preferred_dataset) is None or (
-            target_entry := store.async_get(target_id)
-        ) is None:
+        target_id = store.preferred_dataset if preferred else dataset_id
+        if target_id is None or (target_entry := store.async_get(target_id)) is None:
             raise HomeAssistantError(
-                translation_domain=DOMAIN, translation_key="no_preferred_network"
+                translation_domain=DOMAIN,
+                translation_key="no_preferred_network" if preferred else "dataset_gone",
             )
         target = target_entry.dataset
         target_xpan = target_entry.extended_pan_id.lower()
-        if target_xpan == extended_pan_id:
+        if preferred and target_xpan == extended_pan_id:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="already_preferred"
             )
@@ -468,12 +508,16 @@ async def async_merge_network(hass: HomeAssistant, extended_pan_id: str) -> int:
         ):
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
-                translation_key="preferred_dataset_incomplete",
+                translation_key="preferred_dataset_incomplete"
+                if preferred
+                else "dataset_incomplete",
             )
         networks = {extended_pan_id, target_xpan}
         windows = await async_get_propagation_windows(hass)
-        _check_not_propagating(windows, (extended_pan_id, target_xpan))
-        manager, router, active = await _async_router_on(hass, extended_pan_id)
+        _check_not_propagating(windows, networks)
+        manager, router, active = await _async_router_on(
+            hass, extended_pan_id, router_id
+        )
 
         pins: set[int] = set()
         for each in _managers(hass):
@@ -496,22 +540,24 @@ async def async_merge_network(hass: HomeAssistant, extended_pan_id: str) -> int:
             # Preference changes and imports take no lock, and the reads
             # and the window's save took a while.
             if (
-                store.preferred_dataset != target_id
+                (preferred and store.preferred_dataset != target_id)
                 or (current := store.async_get(target_id)) is None
                 or current.tlv != target_entry.tlv
             ):
                 raise _Refused(
                     translation_domain=DOMAIN,
-                    translation_key="preferred_dataset_changed",
+                    translation_key="preferred_dataset_changed"
+                    if preferred
+                    else "dataset_changed",
                 )
 
-        merged, result, delay = await _async_write(
+        moved, result, delay = await _async_write(
             hass, windows, manager, router, networks, pending, check_target
         )
 
-    await _async_changed(hass, merged, result, networks)
+    await _async_changed(hass, moved, result, networks)
     _LOGGER.info(
-        "Merging Thread network %s into %s through %s in %s s",
+        "Moving Thread network %s onto %s through %s in %s s",
         extended_pan_id,
         target_xpan,
         router.name,

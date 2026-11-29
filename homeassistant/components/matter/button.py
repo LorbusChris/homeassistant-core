@@ -88,7 +88,7 @@ class MatterThreadNetworkAdoptButton(MatterEntity, ButtonEntity):
     async def async_press(self) -> None:
         """Adopt a router without a network into the preferred one."""
         await _async_require_admin(self.hass, self._context)
-        if (preferred := await async_get_preferred_dataset(self.hass)) is None:
+        if await async_get_preferred_dataset(self.hass) is None:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="no_preferred_dataset"
             )
@@ -101,7 +101,7 @@ class MatterThreadNetworkAdoptButton(MatterEntity, ButtonEntity):
                 self.hass,
                 self.matter_client,
                 self._endpoint,
-                bytes.fromhex(preferred),
+                None,
                 adopt_only=True,
             ),
             f"matter_adopt_thread_network_{self._endpoint.node.node_id}",

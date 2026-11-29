@@ -1027,6 +1027,9 @@
     "thread_pan_change_unsupported": {
       "message": "The border router cannot change the Thread network it runs."
     },
+    "thread_router_unavailable": {
+      "message": "The border router is no longer available."
+    },
     "unknown_dataset": {
       "message": "Home Assistant stores no Thread dataset with ID {dataset_id}."
     },
