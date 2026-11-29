@@ -11,7 +11,6 @@ import random
 from typing import TYPE_CHECKING, Any, Concatenate, cast
 
 import aiohttp
-from awesomeversion import AwesomeVersion, AwesomeVersionException
 import python_otbr_api
 from python_otbr_api import (
     PENDING_DATASET_DELAY_TIMER,
@@ -55,9 +54,6 @@ PROPAGATION_WINDOWS_KEY: HassKey[PropagationWindows] = HassKey(
 PROPAGATION_WINDOWS_STORAGE_KEY = f"{DOMAIN}.propagation_windows"
 PROPAGATION_WINDOWS_STORAGE_VERSION = 1
 
-# From this REST API version the router registers pending datasets with the
-# leader instead of writing them locally (ot-br-posix#3582).
-_LEADER_REGISTERING_API = AwesomeVersion("0.6.0")
 
 # The one reason ot-br-posix gives for a rejected pending dataset.
 _REJECTED_BY_LEADER = "rejected by leader"
@@ -92,38 +88,6 @@ def timestamp_parts(
     if isinstance(item, tlv_parser.Timestamp):
         return (item.seconds, item.ticks)
     return (0, 0)
-
-
-def _on_channel(
-    active: dict[MeshcopTLVType | int, tlv_parser.MeshcopTLVItem], channel: int
-) -> tuple[dict[MeshcopTLVType | int, tlv_parser.MeshcopTLVItem], tuple[int, int]]:
-    """Return the active dataset moved to a channel, and its new timestamp.
-
-    Stamped as python-otbr-api stamps a channel change: one second up.
-    """
-    moved = dict(active)
-    moved[MeshcopTLVType.CHANNEL] = tlv_parser.MeshcopTLVItem(
-        MeshcopTLVType.CHANNEL, bytes([0, channel >> 8, channel & 0xFF])
-    )
-    stamp = active.get(MeshcopTLVType.ACTIVETIMESTAMP)
-    seconds, ticks, authoritative = (
-        (stamp.seconds + 1, stamp.ticks, stamp.authoritative)
-        if isinstance(stamp, tlv_parser.Timestamp)
-        else (1, 0, False)
-    )
-    try:
-        moved[MeshcopTLVType.ACTIVETIMESTAMP] = tlv_parser.Timestamp.from_values(
-            MeshcopTLVType.ACTIVETIMESTAMP,
-            seconds=seconds,
-            ticks=ticks,
-            authoritative=authoritative,
-        )
-    except tlv_parser.TLVError as err:
-        # The seconds no longer fit the wire format.
-        raise HomeAssistantError(
-            translation_domain=DOMAIN, translation_key="timestamp_exhausted"
-        ) from err
-    return moved, (seconds, ticks)
 
 
 class PropagationWindows:
@@ -229,11 +193,10 @@ async def _router_holds_a_pending_dataset(data: OTBRData) -> bool:
     and so holds no copy right after a write.
     """
     try:
-        version = await data.get_api_version()
-        if version is not None and AwesomeVersion(version) >= _LEADER_REGISTERING_API:
+        if await data.registers_pending_dataset_with_leader():
             return True
         return await data.get_pending_dataset_tlvs() is not None
-    except HomeAssistantError, AwesomeVersionException:
+    except HomeAssistantError:
         return True
 
 
@@ -355,6 +318,11 @@ class OTBRData:
         return await self.api.get_api_version()
 
     @_handle_otbr_error
+    async def registers_pending_dataset_with_leader(self) -> bool:
+        """Return whether the router registers pending datasets with the leader."""
+        return await self.api.registers_pending_dataset_with_leader()
+
+    @_handle_otbr_error
     async def set_enabled(self, enabled: bool) -> None:
         """Enable or disable the router."""
         return await self.api.set_enabled(enabled)
@@ -441,14 +409,20 @@ class OTBRData:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="router_dataset_outdated"
             )
-        moved, stamp = _on_channel(active, channel)
-        pending = dict(moved)
-        pending[MeshcopTLVType.PENDINGTIMESTAMP] = tlv_parser.Timestamp.from_values(
-            MeshcopTLVType.PENDINGTIMESTAMP, seconds=stamp[0], ticks=stamp[1]
-        )
-        pending[MeshcopTLVType.DELAYTIMER] = tlv_parser.DelayTimer.from_milliseconds(
-            int(delay * 1000)
-        )
+        try:
+            pending = tlv_parser.pending_channel_change(
+                active, channel, int(delay * 1000)
+            )
+        except tlv_parser.TLVError as err:
+            # The seconds no longer fit the wire format.
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="timestamp_exhausted"
+            ) from err
+        moved = {
+            tag: item
+            for tag, item in pending.items()
+            if tag not in (MeshcopTLVType.PENDINGTIMESTAMP, MeshcopTLVType.DELAYTIMER)
+        }
         pending_tlvs = bytes.fromhex(tlv_parser.encode_tlv(pending))
         try:
             await windows.async_write(
