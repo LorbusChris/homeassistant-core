@@ -9,7 +9,7 @@ from homeassistant.components.homeassistant_hardware.helpers import (
     async_notify_firmware_info,
     async_register_firmware_info_provider,
 )
-from homeassistant.components.thread import async_add_dataset
+from homeassistant.components.thread import async_add_dataset, async_get_dataset_lock
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import (
     ConfigEntryError,
@@ -26,7 +26,6 @@ from .types import OTBRConfigEntry
 from .util import (
     GetBorderAgentIdNotSupported,
     OTBRData,
-    async_get_dataset_lock,
     update_issues,
     update_unique_id,
 )

@@ -13,7 +13,12 @@ from homeassistant.components import websocket_api
 from homeassistant.components.homeassistant_hardware.silabs_multiprotocol_addon import (
     is_multiprotocol_url,
 )
-from homeassistant.components.thread import async_add_dataset, async_get_dataset
+from homeassistant.components.thread import (
+    async_add_dataset,
+    async_get_dataset,
+    async_get_dataset_lock,
+    async_get_propagation_windows,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.translation import async_get_exception_message
@@ -21,8 +26,6 @@ from homeassistant.helpers.translation import async_get_exception_message
 from .const import DEFAULT_CHANNEL, DOMAIN
 from .util import (
     OTBRData,
-    async_get_dataset_lock,
-    async_get_propagation_windows,
     compose_default_network_name,
     generate_random_pan_id,
     get_allowed_channel,

@@ -12,7 +12,7 @@ import python_otbr_api
 from zeroconf.asyncio import AsyncServiceInfo
 
 from homeassistant.components import otbr, thread
-from homeassistant.components.thread import discovery
+from homeassistant.components.thread import async_get_dataset_lock, discovery
 from homeassistant.config_entries import SOURCE_HASSIO, SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
@@ -337,7 +337,7 @@ async def test_setup_waits_for_the_dataset_lock(
     with patch(
         "homeassistant.components.thread.dataset_store.DatasetStore.async_add"
     ) as mock_add:
-        async with otbr.util.async_get_dataset_lock(hass):
+        async with async_get_dataset_lock(hass):
             task = hass.async_create_task(
                 hass.config_entries.async_setup(config_entry.entry_id)
             )

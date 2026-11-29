@@ -26,7 +26,7 @@ from homeassistant.components.homeassistant_hardware.util import (
     FirmwareInfo,
     OwningAddon,
 )
-from homeassistant.components.otbr.util import (
+from homeassistant.components.thread.pending_dataset import (
     PROPAGATION_WINDOWS_STORAGE_KEY,
     PROPAGATION_WINDOWS_STORAGE_VERSION,
     async_get_dataset_lock,

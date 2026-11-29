@@ -18,12 +18,12 @@ from python_otbr_api import (
 from homeassistant.components.otbr import (
     silabs_multiprotocol as otbr_silabs_multiprotocol,
 )
-from homeassistant.components.otbr.util import (
+from homeassistant.components.thread import dataset_store
+from homeassistant.components.thread.pending_dataset import (
     PROPAGATION_WINDOWS_STORAGE_KEY,
     PROPAGATION_WINDOWS_STORAGE_VERSION,
     async_get_propagation_windows,
 )
-from homeassistant.components.thread import dataset_store
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util

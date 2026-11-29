@@ -1,10 +1,9 @@
 """Utility functions for the OpenThread Border Router integration."""
 
-import asyncio
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
 import dataclasses
-from functools import wraps
+from functools import partial, wraps
 import logging
 import math
 import random
@@ -28,16 +27,14 @@ from homeassistant.components.homeassistant_hardware.silabs_multiprotocol_addon 
 from homeassistant.components.thread import (
     DatasetAddResult,
     async_add_dataset,
+    async_get_propagation_windows,
     async_get_store,
 )
 from homeassistant.config_entries import SOURCE_USER
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.singleton import singleton
-from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
-from homeassistant.util.hass_dict import HassKey
 
 from .const import API_TIMEOUT, DOMAIN
 
@@ -47,19 +44,11 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
-DATASET_LOCK_KEY: HassKey[asyncio.Lock] = HassKey("otbr_dataset_lock")
-PROPAGATION_WINDOWS_KEY: HassKey[PropagationWindows] = HassKey(
-    "otbr_propagation_windows"
-)
-PROPAGATION_WINDOWS_STORAGE_KEY = f"{DOMAIN}.propagation_windows"
-PROPAGATION_WINDOWS_STORAGE_VERSION = 1
-
-
 # The one reason ot-br-posix gives for a rejected pending dataset.
 _REJECTED_BY_LEADER = "rejected by leader"
 
 # Two reads within the API timeout, then the write waiting for the leader.
-_WRITE_WINDOW_S = 2 * API_TIMEOUT + PENDING_DATASET_TIMEOUT
+WRITE_WINDOW_S = 2 * API_TIMEOUT + PENDING_DATASET_TIMEOUT
 
 
 def _seconds_left(until: float) -> int:
@@ -88,87 +77,6 @@ def timestamp_parts(
     if isinstance(item, tlv_parser.Timestamp):
         return (item.seconds, item.ticks)
     return (0, 0)
-
-
-class PropagationWindows:
-    """Per network, until when a pending dataset sent from here propagates.
-
-    Kept on disk and across routers: one that has not learned a pending
-    dataset yet would accept a second one superseding it.
-    """
-
-    def __init__(self, hass: HomeAssistant) -> None:
-        """Initialize the record."""
-        self._store = Store[dict[str, float]](
-            hass,
-            PROPAGATION_WINDOWS_STORAGE_VERSION,
-            PROPAGATION_WINDOWS_STORAGE_KEY,
-            # A restart mid-write must not truncate the record.
-            atomic_writes=True,
-        )
-        self._until: dict[str, float] = {}
-
-    async def async_load(self) -> None:
-        """Load the recorded windows."""
-        if data := await self._store.async_load():
-            self._until = data
-
-    def seconds_left(self, extended_pan_id: str) -> int:
-        """Return the seconds a network's window has left, zero when none is open."""
-        return _seconds_left(self._until.get(extended_pan_id, 0))
-
-    async def async_write(
-        self,
-        data: OTBRData,
-        extended_pan_id: str,
-        delay: float,
-        write: Callable[[], Coroutine[Any, Any, None]],
-    ) -> None:
-        """Run a pending dataset write inside the window it opens on the mesh.
-
-        Opened before the write, wide enough to cover the write itself; then
-        set to the delay from the router's answer, or handed back if nothing
-        was written.
-        """
-        previous = self._until.get(extended_pan_id)
-
-        async def set_until(until: float | None) -> None:
-            if until is None:
-                self._until.pop(extended_pan_id, None)
-            else:
-                self._until[extended_pan_id] = until
-            await self._store.async_save(self._until)
-
-        await set_until(dt_util.utcnow().timestamp() + delay + _WRITE_WINDOW_S)
-        try:
-            await write()
-        except HomeAssistantError as err:
-            if not _write_may_have_landed(err):
-                in_flight = False
-            elif isinstance(
-                err.__cause__, python_otbr_api.PendingDatasetOutcomeUnknownError
-            ):
-                # The leader did not answer: it may be propagating.
-                in_flight = True
-            else:
-                # The connection dropped: ask the router.
-                in_flight = await _router_holds_a_pending_dataset(data)
-            if in_flight:
-                # Measured from the latest moment the write can have landed.
-                await set_until(dt_util.utcnow().timestamp() + delay)
-            else:
-                await set_until(previous)
-            raise
-        # Counted from the router's answer, not from the request.
-        await set_until(dt_util.utcnow().timestamp() + delay)
-
-
-@singleton(PROPAGATION_WINDOWS_KEY, async_=True)
-async def async_get_propagation_windows(hass: HomeAssistant) -> PropagationWindows:
-    """Return the propagation windows, loading them on first use."""
-    windows = PropagationWindows(hass)
-    await windows.async_load()
-    return windows
 
 
 def _write_may_have_landed(err: HomeAssistantError) -> bool:
@@ -200,15 +108,15 @@ async def _router_holds_a_pending_dataset(data: OTBRData) -> bool:
         return True
 
 
-@callback
-def async_get_dataset_lock(hass: HomeAssistant) -> asyncio.Lock:
-    """Return the lock serializing dataset writes across all config entries.
-
-    Callers hold it across their read and write.
-    """
-    if (lock := hass.data.get(DATASET_LOCK_KEY)) is None:
-        lock = hass.data[DATASET_LOCK_KEY] = asyncio.Lock()
-    return lock
+async def async_write_in_flight(data: OTBRData, err: HomeAssistantError) -> bool:
+    """Return whether a failed pending dataset write may still propagate."""
+    if not _write_may_have_landed(err):
+        return False
+    if isinstance(err.__cause__, python_otbr_api.PendingDatasetOutcomeUnknownError):
+        # The leader did not answer: it may be propagating.
+        return True
+    # The connection dropped: ask the router.
+    return await _router_holds_a_pending_dataset(data)
 
 
 INSECURE_NETWORK_KEYS = (
@@ -426,10 +334,11 @@ class OTBRData:
         pending_tlvs = bytes.fromhex(tlv_parser.encode_tlv(pending))
         try:
             await windows.async_write(
-                self,
-                extended_pan_id,
+                (extended_pan_id,),
                 delay,
                 lambda: self.set_pending_dataset_tlvs(pending_tlvs),
+                write_timeout=WRITE_WINDOW_S,
+                in_flight=partial(async_write_in_flight, self),
             )
         except HomeAssistantError as err:
             if _write_may_have_landed(err):

@@ -13,7 +13,11 @@ import yarl
 
 from homeassistant.components.hassio import AddonError, AddonManager
 from homeassistant.components.homeassistant_yellow import hardware as yellow_hardware
-from homeassistant.components.thread import async_get_preferred_dataset
+from homeassistant.components.thread import (
+    async_get_dataset_lock,
+    async_get_preferred_dataset,
+    async_get_propagation_windows,
+)
 from homeassistant.config_entries import (
     SOURCE_HASSIO,
     SOURCE_RECONFIGURE,
@@ -29,8 +33,6 @@ from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 
 from .const import API_TIMEOUT, DEFAULT_CHANNEL, DOMAIN
 from .util import (
-    async_get_dataset_lock,
-    async_get_propagation_windows,
     compose_default_network_name,
     generate_random_pan_id,
     get_allowed_channel,

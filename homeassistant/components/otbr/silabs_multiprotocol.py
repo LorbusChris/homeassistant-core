@@ -10,11 +10,12 @@ import aiohttp
 from homeassistant.components.homeassistant_hardware.silabs_multiprotocol_addon import (
     is_multiprotocol_url,
 )
+from homeassistant.components.thread import async_get_dataset_lock
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN
-from .util import OTBRData, async_get_dataset_lock
+from .util import OTBRData
 
 if TYPE_CHECKING:
     from .types import OTBRConfigEntry
