@@ -20,6 +20,7 @@ from .dataset_store import (
 from .network_change import (
     BorderRouterManager,
     ManagedBorderRouter,
+    async_change_channel,
     async_check_no_pending_dataset,
     async_list_managed_networks,
     async_merge_network,
@@ -47,6 +48,7 @@ __all__ = [
     "NetworkHold",
     "PropagationWindows",
     "async_add_dataset",
+    "async_change_channel",
     "async_check_no_pending_dataset",
     "async_get_dataset",
     "async_get_dataset_id",
