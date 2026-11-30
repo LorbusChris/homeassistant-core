@@ -1,16 +1,35 @@
 """Test OTBR Silicon Labs Multiprotocol support."""
 
-from unittest.mock import AsyncMock, patch
+import asyncio
+from collections.abc import Generator
+import dataclasses
+from http import HTTPStatus
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
 
+from freezegun.api import FrozenDateTimeFactory
 import pytest
-from python_otbr_api import ActiveDataSet, tlv_parser
+from pytest_homeassistant.common import async_fire_time_changed
+from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
+from python_otbr_api import (
+    ActiveDataSet,
+    PendingDatasetOutcomeUnknownError,
+    PendingDatasetRejectedError,
+    Timestamp,
+    tlv_parser,
+)
 
 from homeassistant.components.otbr import (
     silabs_multiprotocol as otbr_silabs_multiprotocol,
 )
-from homeassistant.components.thread import dataset_store
-from homeassistant.core import HomeAssistant
+from homeassistant.components.thread import (
+    async_get_dataset_lock,
+    dataset_store,
+    pending_dataset,
+)
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 
 from . import DATASET_CH16
 
@@ -31,69 +50,314 @@ DATASET_CH16_PENDING = (
 )
 
 
+def _dataset_without(tag: tlv_parser.MeshcopTLVType) -> bytes:
+    """Return DATASET_CH16 without one of its TLVs."""
+    dataset = tlv_parser.parse_tlv(DATASET_CH16.hex())
+    dataset.pop(tag)
+    return bytes.fromhex(tlv_parser.encode_tlv(dataset))
+
+
 @pytest.fixture(autouse=True)
 def mock_supervisor_client(supervisor_client: AsyncMock) -> None:
     """Mock supervisor client."""
 
 
+@pytest.fixture(autouse=True)
+def router_on_its_network() -> Generator[None]:
+    """Have the router report the network of DATASET_CH16 as its active one."""
+    with patch(
+        "python_otbr_api.OTBR.get_active_dataset",
+        return_value=ActiveDataSet(
+            channel=16,
+            extended_pan_id="F642646DA209B1C0",
+            active_timestamp=Timestamp(seconds=1, ticks=0),
+        ),
+    ):
+        yield
+
+
+def _moved_to(channel: int) -> bytes:
+    """Return DATASET_CH16 as the router runs it once moved to a channel."""
+    dataset = tlv_parser.parse_tlv(DATASET_CH16.hex())
+    dataset[tlv_parser.MeshcopTLVType.CHANNEL] = tlv_parser.Channel.from_channel(
+        channel
+    )
+    dataset[tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP] = (
+        tlv_parser.Timestamp.from_values(
+            tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP, seconds=2
+        )
+    )
+    return bytes.fromhex(tlv_parser.encode_tlv(dataset))
+
+
+def _dataset_with_extended_pan_id(extended_pan_id: str) -> bytes:
+    """Return DATASET_CH16 for another network, newer than the stored one."""
+    dataset = tlv_parser.parse_tlv(DATASET_CH16.hex())
+    dataset[tlv_parser.MeshcopTLVType.EXTPANID] = tlv_parser.MeshcopTLVItem(
+        tlv_parser.MeshcopTLVType.EXTPANID, bytes.fromhex(extended_pan_id)
+    )
+    dataset[tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP] = (
+        tlv_parser.Timestamp.from_values(
+            tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP, seconds=9
+        )
+    )
+    return bytes.fromhex(tlv_parser.encode_tlv(dataset))
+
+
 async def test_async_change_channel(
-    hass: HomeAssistant, otbr_config_entry_multipan
+    hass: HomeAssistant,
+    otbr_config_entry_multipan: str,
+    get_active_dataset_tlvs: AsyncMock,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Test async_change_channel."""
-
-    store = await dataset_store.async_get_store(hass)
-    assert len(store.datasets) == 1
-    assert list(store.datasets.values())[0].tlv == DATASET_CH16.hex()
-
-    with (
-        patch("python_otbr_api.OTBR.set_channel") as mock_set_channel,
-        patch(
-            "python_otbr_api.OTBR.get_pending_dataset_tlvs",
-            return_value=bytes.fromhex(DATASET_CH16_PENDING),
-        ),
-    ):
+    """The router builds the change; it is stored once the router runs it."""
+    with patch("python_otbr_api.OTBR.set_channel") as mock_set_channel:
         await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
     mock_set_channel.assert_awaited_once_with(15, delay=5 * 300 * 1000)
 
-    pending_dataset = tlv_parser.parse_tlv(DATASET_CH16_PENDING)
-    pending_dataset.pop(tlv_parser.MeshcopTLVType.DELAYTIMER)
+    # Not before the change is through: the mesh still runs the old dataset.
+    store = await dataset_store.async_get_store(hass)
+    assert [entry.tlv for entry in store.datasets.values()] == [DATASET_CH16.hex()]
 
-    assert len(store.datasets) == 1
-    assert list(store.datasets.values())[0].tlv == tlv_parser.encode_tlv(
-        pending_dataset
+    moved = _moved_to(15)
+    get_active_dataset_tlvs.return_value = moved
+    freezer.tick(5 * 300)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert [bytes.fromhex(entry.tlv) for entry in store.datasets.values()] == [moved]
+
+
+async def test_a_change_read_back_refreshes_the_repair_issues(
+    hass: HomeAssistant,
+    otbr_config_entry_multipan: str,
+    multiprotocol_addon_manager_mock: Mock,
+    get_active_dataset_tlvs: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    """The router's repair issues are judged against the channel it moved to."""
+    multiprotocol_addon_manager_mock.async_get_channel = Mock(return_value=15)
+    # Set up again with Zigbee on channel 15 and the router on 16.
+    assert await hass.config_entries.async_reload(otbr_config_entry_multipan)
+    issue_id = f"otbr_zha_channel_collision_{otbr_config_entry_multipan}"
+    assert issue_registry.async_get_issue("otbr", issue_id)
+
+    with patch("python_otbr_api.OTBR.set_channel"):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+    get_active_dataset_tlvs.return_value = _moved_to(15)
+    freezer.tick(5 * 300)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert issue_registry.async_get_issue("otbr", issue_id) is None
+
+
+async def test_a_change_under_way_finishes_when_its_caller_is_cancelled(
+    hass: HomeAssistant, otbr_config_entry_multipan: str
+) -> None:
+    """Cancelling the caller lets a write under way finish, holding the lock."""
+    writing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def write(*_args: Any, **_kwargs: Any) -> None:
+        writing.set()
+        await release.wait()
+
+    with patch(
+        "python_otbr_api.OTBR.set_channel", side_effect=write
+    ) as mock_set_channel:
+        caller = asyncio.create_task(
+            otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+        )
+        await writing.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        # The change keeps the lock until the write is through.
+        assert async_get_dataset_lock(hass).locked()
+        release.set()
+        # Taken once the change is done.
+        async with async_get_dataset_lock(hass):
+            pass
+
+    mock_set_channel.assert_awaited_once()
+
+
+async def test_stopping_waits_for_a_change_under_way(
+    hass: HomeAssistant, otbr_config_entry_multipan: str
+) -> None:
+    """Stopping waits for a write under way to finish."""
+    writing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def write(*_args: Any, **_kwargs: Any) -> None:
+        writing.set()
+        await release.wait()
+
+    with patch(
+        "python_otbr_api.OTBR.set_channel", side_effect=write
+    ) as mock_set_channel:
+        caller = asyncio.create_task(
+            otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+        )
+        await writing.wait()
+        stop = asyncio.create_task(hass.async_stop(force=True))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        # Nothing is stopped before the change is through.
+        assert hass.state is CoreState.running
+        release.set()
+        await stop
+        await caller
+
+    mock_set_channel.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_an_unanswered_change_is_reported_and_read_back(
+    hass: HomeAssistant,
+    get_active_dataset_tlvs: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A change whose outcome is unknown is stored if the router runs it once through."""
+    with (
+        patch(
+            "python_otbr_api.OTBR.set_channel",
+            side_effect=PendingDatasetOutcomeUnknownError("no answer"),
+        ),
+        pytest.raises(HomeAssistantError) as exc_info,
+    ):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    assert exc_info.value.translation_key == "pending_dataset_unanswered"
+    store = await dataset_store.async_get_store(hass)
+    assert [entry.tlv for entry in store.datasets.values()] == [DATASET_CH16.hex()]
+
+    moved = _moved_to(15)
+    get_active_dataset_tlvs.return_value = moved
+    freezer.tick(5 * 300)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert [bytes.fromhex(entry.tlv) for entry in store.datasets.values()] == [moved]
+
+
+def _puts(aioclient_mock: AiohttpClientMocker) -> list[Any]:
+    return [call for call in aioclient_mock.mock_calls if call[0].upper() == "PUT"]
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_pending_dataset_on_the_router_refuses_the_change(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """python-otbr-api asks the router for a pending dataset before writing one."""
+    aioclient_mock.get(
+        f"{OTBR_MULTIPAN_URL}/node/dataset/pending", text=DATASET_CH16_PENDING
     )
 
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
 
-async def test_async_change_channel_no_pending(
-    hass: HomeAssistant, otbr_config_entry_multipan
+    assert exc_info.value.translation_key == "pending_dataset_in_place"
+    assert _puts(aioclient_mock) == []
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_failed_pending_dataset_read_writes_nothing(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:
-    """Test async_change_channel when the pending dataset already expired."""
+    """A router whose pending dataset cannot be read is not written to."""
+    aioclient_mock.get(
+        f"{OTBR_MULTIPAN_URL}/node/dataset/pending",
+        status=HTTPStatus.INTERNAL_SERVER_ERROR,
+    )
 
-    store = await dataset_store.async_get_store(hass)
-    assert len(store.datasets) == 1
-    assert list(store.datasets.values())[0].tlv == DATASET_CH16.hex()
+    with pytest.raises(HomeAssistantError):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    assert _puts(aioclient_mock) == []
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_the_router_refuses_a_second_pending_dataset(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A router that checks If-None-Match itself refuses a second pending dataset."""
+    aioclient_mock.get(
+        f"{OTBR_MULTIPAN_URL}/node/dataset/pending", status=HTTPStatus.NO_CONTENT
+    )
+    aioclient_mock.put(
+        f"{OTBR_MULTIPAN_URL}/node/dataset/pending",
+        status=HTTPStatus.PRECONDITION_FAILED,
+    )
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    assert exc_info.value.translation_key == "pending_dataset_in_place"
+    ((_, _, _, headers),) = _puts(aioclient_mock)
+    assert headers["If-None-Match"] == "*"
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_router_behind_the_store_is_refused(hass: HomeAssistant) -> None:
+    """A router running an older dataset than the one stored is refused unsent."""
+    newer = tlv_parser.parse_tlv(DATASET_CH16.hex())
+    newer[tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP] = tlv_parser.Timestamp.from_values(
+        tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP, seconds=10
+    )
+    await dataset_store.async_add_dataset(hass, "otbr", tlv_parser.encode_tlv(newer))
 
     with (
         patch("python_otbr_api.OTBR.set_channel") as mock_set_channel,
-        patch(
-            "python_otbr_api.OTBR.get_active_dataset_tlvs",
-            return_value=bytes.fromhex(DATASET_CH16_PENDING),
-        ),
-        patch(
-            "python_otbr_api.OTBR.get_pending_dataset_tlvs",
-            return_value=None,
-        ),
+        pytest.raises(HomeAssistantError) as exc_info,
     ):
         await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
-    mock_set_channel.assert_awaited_once_with(15, delay=5 * 300 * 1000)
 
-    pending_dataset = tlv_parser.parse_tlv(DATASET_CH16_PENDING)
-    pending_dataset.pop(tlv_parser.MeshcopTLVType.DELAYTIMER)
+    assert exc_info.value.translation_key == "router_dataset_outdated"
+    mock_set_channel.assert_not_awaited()
 
-    assert len(store.datasets) == 1
-    assert list(store.datasets.values())[0].tlv == tlv_parser.encode_tlv(
-        pending_dataset
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_router_apart_from_the_store_is_refused(hass: HomeAssistant) -> None:
+    """A router running another dataset at the stored timestamp is refused unsent."""
+    store = await dataset_store.async_get_store(hass)
+    (entry,) = store.datasets.values()
+    renamed = tlv_parser.parse_tlv(DATASET_CH16.hex())
+    renamed[tlv_parser.MeshcopTLVType.NETWORKNAME] = tlv_parser.NetworkName(
+        tlv_parser.MeshcopTLVType.NETWORKNAME, b"Renamed"
     )
+    store.datasets[entry.id] = dataclasses.replace(
+        entry, tlv=tlv_parser.encode_tlv(renamed)
+    )
+
+    with (
+        patch("python_otbr_api.OTBR.set_channel") as mock_set_channel,
+        pytest.raises(HomeAssistantError) as exc_info,
+    ):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    assert exc_info.value.translation_key == "router_dataset_outdated"
+    mock_set_channel.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_channel_outside_the_thread_band_is_refused(
+    hass: HomeAssistant,
+) -> None:
+    """A channel outside 11 to 26 is refused before anything is read or built."""
+    with (
+        patch("python_otbr_api.OTBR.set_channel") as mock_set_channel,
+        patch("python_otbr_api.OTBR.get_active_dataset_tlvs") as mock_get_active,
+        pytest.raises(HomeAssistantError) as exc_info,
+    ):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 27, delay=5 * 300)
+
+    assert exc_info.value.translation_key == "invalid_channel"
+    assert exc_info.value.translation_placeholders == {"channel": "27"}
+    mock_set_channel.assert_not_awaited()
+    mock_get_active.assert_not_awaited()
 
 
 async def test_async_change_channel_no_update(
@@ -115,9 +379,11 @@ async def test_async_change_channel_no_update(
             "python_otbr_api.OTBR.get_pending_dataset_tlvs",
             return_value=None,
         ),
+        pytest.raises(HomeAssistantError) as exc_info,
     ):
         await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
-    mock_set_channel.assert_awaited_once_with(15, delay=5 * 300 * 1000)
+    assert exc_info.value.translation_key == "router_has_no_dataset"
+    mock_set_channel.assert_not_awaited()
 
     assert list(store.datasets.values())[0].tlv == DATASET_CH16.hex()
 
@@ -226,3 +492,189 @@ async def test_async_using_multipan_non_matching_url(
     config_entry = hass.config_entries.async_get_entry(otbr_config_entry_multipan)
     config_entry.runtime_data.url = OTBR_NON_MULTIPAN_URL
     assert await otbr_silabs_multiprotocol.async_using_multipan(hass) is False
+
+
+@pytest.mark.parametrize(
+    "active_tlvs",
+    [
+        bytes.fromhex("0E0800000000"),
+        _dataset_without(tlv_parser.MeshcopTLVType.EXTPANID),
+    ],
+    ids=["truncated", "no_extended_pan_id"],
+)
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_router_dataset_naming_no_network_is_refused(
+    hass: HomeAssistant, get_active_dataset_tlvs: AsyncMock, active_tlvs: bytes
+) -> None:
+    """A router whose active dataset names no network is refused unsent."""
+    get_active_dataset_tlvs.return_value = active_tlvs
+    with (
+        patch("python_otbr_api.OTBR.set_channel") as mock_set_channel,
+        pytest.raises(HomeAssistantError) as exc_info,
+    ):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    assert exc_info.value.translation_key == "router_dataset_invalid"
+    mock_set_channel.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_router_without_an_active_timestamp_is_behind_the_store(
+    hass: HomeAssistant, get_active_dataset_tlvs: AsyncMock
+) -> None:
+    """A router reporting no active timestamp is behind any stored one."""
+    get_active_dataset_tlvs.return_value = _dataset_without(
+        tlv_parser.MeshcopTLVType.ACTIVETIMESTAMP
+    )
+    with (
+        patch("python_otbr_api.OTBR.set_channel") as mock_set_channel,
+        pytest.raises(HomeAssistantError) as exc_info,
+    ):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    assert exc_info.value.translation_key == "router_dataset_outdated"
+    mock_set_channel.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("reason", "translation_key"),
+    [
+        ("rejected by leader", "pending_dataset_rejected_by_leader"),
+        ("not attached", "pending_dataset_refused"),
+        ("", "pending_dataset_refused"),
+    ],
+)
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_rejected_change_is_reported(
+    hass: HomeAssistant, reason: str, translation_key: str
+) -> None:
+    """A change the router or the leader rejected is reported, in translated words."""
+    with (
+        patch(
+            "python_otbr_api.OTBR.set_channel",
+            side_effect=PendingDatasetRejectedError(reason),
+        ),
+        pytest.raises(HomeAssistantError) as exc_info,
+    ):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    assert exc_info.value.translation_key == translation_key
+    assert exc_info.value.translation_placeholders is None
+    assert exc_info.value.__cause__.reason == reason
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_rejected_change_is_not_read_back(
+    hass: HomeAssistant,
+    get_active_dataset_tlvs: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A write the router refused sent nothing, so there is nothing to read back."""
+    with (
+        patch(
+            "python_otbr_api.OTBR.set_channel",
+            side_effect=PendingDatasetRejectedError("not attached"),
+        ),
+        pytest.raises(HomeAssistantError),
+    ):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+    reads = get_active_dataset_tlvs.await_count
+
+    freezer.tick(5 * 300)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert get_active_dataset_tlvs.await_count == reads
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_router_switching_late_is_read_back_again(
+    hass: HomeAssistant,
+    get_active_dataset_tlvs: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A router still on the old dataset once the delay is through is read again."""
+    with patch("python_otbr_api.OTBR.set_channel"):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    freezer.tick(5 * 300)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    store = await dataset_store.async_get_store(hass)
+    assert [entry.tlv for entry in store.datasets.values()] == [DATASET_CH16.hex()]
+
+    moved = _moved_to(15)
+    get_active_dataset_tlvs.return_value = moved
+    freezer.tick(pending_dataset.READ_BACK_RETRY_S)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert [bytes.fromhex(entry.tlv) for entry in store.datasets.values()] == [moved]
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_router_that_cannot_be_read_back_is_tried_again(
+    hass: HomeAssistant,
+    get_active_dataset_tlvs: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A read-back that fails is tried again, a few times at most."""
+    with patch("python_otbr_api.OTBR.set_channel"):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    get_active_dataset_tlvs.side_effect = HomeAssistantError("down")
+    reads = get_active_dataset_tlvs.await_count
+    freezer.tick(5 * 300)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    for _ in range(pending_dataset.READ_BACK_TRIES):
+        freezer.tick(pending_dataset.READ_BACK_RETRY_S)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert (
+        get_active_dataset_tlvs.await_count - reads == pending_dataset.READ_BACK_TRIES
+    )
+
+
+@pytest.mark.usefixtures("otbr_config_entry_multipan")
+async def test_a_router_on_a_network_the_store_does_not_know_is_not_read_again(
+    hass: HomeAssistant,
+    get_active_dataset_tlvs: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A router that runs a network the store does not know ends its read-back."""
+    with patch("python_otbr_api.OTBR.set_channel"):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+
+    get_active_dataset_tlvs.return_value = _dataset_with_extended_pan_id(
+        "0102030405060708"
+    )
+    reads = get_active_dataset_tlvs.await_count
+    for seconds in (5 * 300, pending_dataset.READ_BACK_RETRY_S):
+        freezer.tick(seconds)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert get_active_dataset_tlvs.await_count - reads == 1
+    store = await dataset_store.async_get_store(hass)
+    assert [entry.tlv for entry in store.datasets.values()] == [DATASET_CH16.hex()]
+
+
+async def test_unloading_the_router_calls_its_read_back_off(
+    hass: HomeAssistant,
+    otbr_config_entry_multipan: str,
+    get_active_dataset_tlvs: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A router unloaded before the change is through is not read back."""
+    with patch("python_otbr_api.OTBR.set_channel"):
+        await otbr_silabs_multiprotocol.async_change_channel(hass, 15, delay=5 * 300)
+    assert await hass.config_entries.async_unload(otbr_config_entry_multipan)
+    reads = get_active_dataset_tlvs.await_count
+
+    freezer.tick(5 * 300)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert get_active_dataset_tlvs.await_count == reads
