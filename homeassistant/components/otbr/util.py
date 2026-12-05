@@ -21,6 +21,7 @@ from homeassistant.components.homeassistant_hardware.silabs_multiprotocol_addon 
 from homeassistant.components.thread import (
     DatasetEntry,
     async_add_dataset,
+    async_check_no_pending_dataset,
     async_get_dataset_lock,
     async_get_propagation_windows,
     async_get_store,
@@ -303,8 +304,9 @@ class OTBRData:
     ) -> None:
         """Change the channel with a pending dataset the router builds.
 
-        Refused while the network's window is open and through a router behind
-        the stored dataset. The store keeps the dataset the mesh runs: what the
+        Refused while the network's window is open or a managed router of it
+        holds a pending dataset, and through a router behind the stored
+        dataset. The store keeps the dataset the mesh runs: what the
         router runs is read back once the window closes, also after a write
         that may have landed unanswered. Hold the dataset lock.
         """
@@ -331,6 +333,9 @@ class OTBRData:
                 translation_key="dataset_propagating",
                 translation_placeholders={"remaining": str(remaining)},
             )
+        await async_check_no_pending_dataset(
+            hass, extended_pan_id, checked=(DOMAIN, self.entry_id)
+        )
         # A router behind the stored dataset, or at its timestamp with another
         # one, missed a change.
         store = await async_get_store(hass)

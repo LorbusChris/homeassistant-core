@@ -83,6 +83,14 @@ class PropagationWindows:
         """Return the seconds a network's window has left, zero when none is open."""
         return _seconds_left(self._windows.get(extended_pan_id.lower()))
 
+    def open_windows(self) -> dict[str, int]:
+        """Return the seconds each open window has left, by network."""
+        return {
+            key: left
+            for key, window in self._windows.items()
+            if (left := _seconds_left(window))
+        }
+
     async def async_write(
         self,
         extended_pan_ids: Collection[str],

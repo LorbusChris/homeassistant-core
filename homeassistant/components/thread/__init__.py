@@ -14,6 +14,15 @@ from .dataset_store import (
     async_get_preferred_dataset,
     async_get_store,
 )
+from .network_change import (
+    BorderRouterManager,
+    ManagedBorderRouter,
+    async_check_no_pending_dataset,
+    async_list_managed_networks,
+    async_merge_network,
+    async_read_back_open_windows,
+    async_register_border_router_manager,
+)
 from .pending_dataset import (
     PropagationWindows,
     async_get_dataset_lock,
@@ -25,16 +34,22 @@ from .websocket_api import async_setup as async_setup_ws_api
 
 __all__ = [
     "DOMAIN",
+    "BorderRouterManager",
     "DatasetAddResult",
     "DatasetEntry",
+    "ManagedBorderRouter",
     "PropagationWindows",
     "async_add_dataset",
+    "async_check_no_pending_dataset",
     "async_get_dataset",
     "async_get_dataset_lock",
     "async_get_preferred_dataset",
     "async_get_propagation_windows",
     "async_get_store",
+    "async_list_managed_networks",
+    "async_merge_network",
     "async_read_back_later",
+    "async_register_border_router_manager",
     "async_run_dataset_change",
 ]
 
@@ -49,6 +64,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 DOMAIN, context={"source": SOURCE_IMPORT}
             )
         )
+    # A change still spreading at a restart is read back once it is through.
+    hass.async_create_background_task(
+        async_read_back_open_windows(hass), "thread read-back after a restart"
+    )
     async_setup_ws_api(hass)
     return True
 
